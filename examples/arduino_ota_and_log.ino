@@ -18,6 +18,20 @@ static const char* OTA_PROJECT   = "my-esp32";
 static const char* DEVICE_ID     = "esp32-01";
 static const char* FW_VERSION    = "1.0.0";
 
+String jsonEscape(const char* src) {
+  String out;
+  if (!src) return out;
+  for (size_t i = 0; src[i] != '\0'; ++i) {
+    char c = src[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c == '\n') { out += "\\n"; }
+    else if (c == '\r') { out += "\\r"; }
+    else if (c == '\t') { out += "\\t"; }
+    else if ((unsigned char)c >= 0x20) { out += c; }
+  }
+  return out;
+}
+
 void pushRemoteLog(const char* level, const char* tag, const char* msg) {
   if (WiFi.status() != WL_CONNECTED) return;
 
@@ -27,10 +41,10 @@ void pushRemoteLog(const char* level, const char* tag, const char* msg) {
 
   if (http.begin(client, url)) {
     http.addHeader("Content-Type", "application/json");
-    String body = String("{\"level\":\"") + level +
-                  "\",\"tag\":\"" + tag +
-                  "\",\"msg\":\"" + msg +
-                  "\",\"ver\":\"" + FW_VERSION + "\"}";
+    String body = String("{\"level\":\"") + jsonEscape(level) +
+                  "\",\"tag\":\"" + jsonEscape(tag) +
+                  "\",\"msg\":\"" + jsonEscape(msg) +
+                  "\",\"ver\":\"" + jsonEscape(FW_VERSION) + "\"}";
     http.POST(body);
     http.end();
   }
@@ -46,6 +60,9 @@ String extractJsonString(const String& json, const char* key) {
   int firstQuote = json.indexOf('"', colon + 1);
   if (firstQuote < 0) return "";
   int secondQuote = json.indexOf('"', firstQuote + 1);
+  while (secondQuote > 0 && json.charAt(secondQuote - 1) == '\\') {
+    secondQuote = json.indexOf('"', secondQuote + 1);
+  }
   if (secondQuote < 0) return "";
   return json.substring(firstQuote + 1, secondQuote);
 }

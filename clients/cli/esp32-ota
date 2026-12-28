@@ -80,7 +80,8 @@ import re, sys
 raw = sys.argv[1].strip()
 fallback = sys.argv[2]
 s = re.sub(r'[^A-Za-z0-9._-]+', '-', raw).strip('._-')
-if not s or not re.match(r'^[A-Za-z0-9]', s):
+s = re.sub(r'\.{2,}', '.', s)[:64].rstrip('._-')
+if not s or not re.match(r'\A[A-Za-z0-9]', s) or s.lower() in {'latest.json', 'latest.bin'}:
     s = fallback
 print(s)
 PY
@@ -100,33 +101,52 @@ detect_ota_url() {
     return 0
   fi
 
-  local candidates=()
-  if [[ -n "${ESP32_OTA_URLS:-}" ]]; then
-    local normalized="${ESP32_OTA_URLS//,/ }"
-    local item
-    for item in $normalized; do
-      [[ -n "$item" ]] && candidates+=("${item%/}")
-    done
-  fi
-
-  if [[ "${#candidates[@]}" -eq 0 ]]; then
+  if [[ -z "${ESP32_OTA_URLS:-}" ]]; then
     echo "$DEFAULT_OTA_URL"
     return 0
   fi
 
-  if [[ "${#candidates[@]}" -eq 1 ]]; then
-    echo "${candidates[0]}"
+  local raw="${ESP32_OTA_URLS//,/ }"
+  local item u
+  local count=0
+  local joined=""
+  local old_ifs="$IFS"
+  IFS=$' \t\r\n'
+  set -f
+  for item in $raw; do
+    [[ -n "$item" ]] || continue
+    u="${item%/}"
+    count=$((count + 1))
+    if [[ "$count" -eq 1 ]]; then
+      joined="$u"
+    else
+      joined="${joined}, ${u}"
+    fi
+  done
+  set +f
+  IFS="$old_ifs"
+
+  if [[ "$count" -eq 0 ]]; then
+    echo "$DEFAULT_OTA_URL"
     return 0
   fi
 
-  local u
-  for u in "${candidates[@]}"; do
+  IFS=$' \t\r\n'
+  set -f
+  for item in $raw; do
+    [[ -n "$item" ]] || continue
+    u="${item%/}"
     if curl -fsS --connect-timeout 1 --max-time 2 "${u}/health" >/dev/null 2>&1; then
+      set +f
+      IFS="$old_ifs"
       echo "$u"
       return 0
     fi
   done
-  die "Unable to reach any OTA server in ESP32_OTA_URLS (${candidates[*]}). Use -u http://<host>:8090."
+  set +f
+  IFS="$old_ifs"
+
+  die "Unable to reach any OTA server in ESP32_OTA_URLS (${joined}). Use -u http://<host>:8090."
 }
 
 mqtt_publish() {
@@ -179,30 +199,43 @@ disc_pkt = bytes([0xE0, 0x00])
 
 with socket.create_connection((host, port), timeout=3) as s:
     s.sendall(connect_pkt)
-    resp = s.recv(4)
-    if len(resp) < 4 or resp[0] != 0x20 or resp[3] != 0x00:
-        raise RuntimeError(f"MQTT CONNACK failed: {resp!r}")
+    resp = bytearray()
+    while len(resp) < 4:
+        chunk = s.recv(4 - len(resp))
+        if not chunk:
+            break
+        resp.extend(chunk)
+    if len(resp) < 4 or resp[0] != 0x20 or resp[1] != 0x02 or resp[3] != 0x00:
+        raise RuntimeError(f"MQTT CONNACK failed: {bytes(resp)!r}")
     s.sendall(pub_pkt)
     s.sendall(disc_pkt)
 PY
 }
 
+require_arg() {
+  if [[ "$1" -lt 2 ]] || [[ -z "${3:-}" && "$2" != "-n" && "$2" != "--notes" ]]; then
+    die "Missing value for $2"
+  fi
+}
+
 # Parse CLI arguments
+NOTES_SET=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -p|--project) PROJECT="${2:?missing value for --project}"; shift 2 ;;
-    -v|--version) VERSION="${2:?missing value for --version}"; shift 2 ;;
-    -n|--notes)   NOTES="${2:?missing value for --notes}"; shift 2 ;;
-    -e|--env)     PIO_ENV="${2:?missing value for --env}"; shift 2 ;;
-    -b|--bin)     BIN_PATH="${2:?missing value for --bin}"; NO_BUILD=1; shift 2 ;;
+    -p|--project) require_arg "$#" "$1" "${2:-}"; PROJECT="$2"; shift 2 ;;
+    -v|--version) require_arg "$#" "$1" "${2:-}"; VERSION="$2"; shift 2 ;;
+    -n|--notes)   [[ $# -ge 2 ]] || die "Missing value for $1"; NOTES="$2"; NOTES_SET=1; shift 2 ;;
+    -e|--env)     require_arg "$#" "$1" "${2:-}"; PIO_ENV="$2"; shift 2 ;;
+    -b|--bin)     require_arg "$#" "$1" "${2:-}"; BIN_PATH="$2"; NO_BUILD=1; shift 2 ;;
     --no-build)   NO_BUILD=1; shift ;;
-    -u|--url)     OTA_URL="${2:?missing value for --url}"; shift 2 ;;
+    -u|--url)     require_arg "$#" "$1" "${2:-}"; OTA_URL="$2"; shift 2 ;;
     --notify)     NOTIFY_MQTT=1; shift ;;
-    --topic)      MQTT_TOPIC="${2:?missing value for --topic}"; shift 2 ;;
-    --info)       MODE="info"; QUERY_TARGET="${2:?missing project name for --info}"; shift 2 ;;
+    --topic)      require_arg "$#" "$1" "${2:-}"; MQTT_TOPIC="$2"; shift 2 ;;
+    --info)       require_arg "$#" "$1" "${2:-}"; MODE="info"; QUERY_TARGET="$2"; shift 2 ;;
     --logs)
+      require_arg "$#" "$1" "${2:-}"
       MODE="logs"
-      QUERY_TARGET="${2:?missing device name for --logs}"
+      QUERY_TARGET="$2"
       shift 2
       if [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; then
         LOG_LIMIT="$1"
@@ -251,7 +284,7 @@ else
 fi
 
 # Determine notes
-if [[ -z "$NOTES" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if [[ "$NOTES_SET" -eq 0 && -z "$NOTES" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   NOTES="$(git log -1 --pretty=%s 2>/dev/null || true)"
 fi
 
@@ -293,13 +326,17 @@ PY
           IDF_EXPORT="${IDF_PATH}/export.sh"
         else
           for f in "$HOME"/.espressif/v*/esp-idf/export.sh "$HOME"/esp/esp-idf/export.sh; do
-            [[ -f "$f" ]] && IDF_EXPORT="$f"
+            if [[ -f "$f" ]]; then
+              IDF_EXPORT="$f"
+            fi
           done
         fi
         [[ -n "$IDF_EXPORT" ]] || die "'idf.py' not found and no ESP-IDF export.sh detected. Source ESP-IDF or use --bin."
         echo "Loading ESP-IDF environment: $IDF_EXPORT"
+        set +u
         # shellcheck disable=SC1090
         source "$IDF_EXPORT" >/dev/null
+        set -u
       fi
       idf.py build
     fi
@@ -325,11 +362,14 @@ SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
 echo "Uploading firmware to ${BASE_URL}"
 echo "  Project: ${PROJECT} | Version: ${VERSION} | File: ${BIN_PATH} (${SIZE_BYTES} bytes)"
 
+ESCAPED_BIN="${BIN_PATH//\\/\\\\}"
+ESCAPED_BIN="${ESCAPED_BIN//\"/\\\"}"
+
 RESP="$(curl -fsS -X POST \
-  -F "project=${PROJECT}" \
-  -F "version=${VERSION}" \
-  -F "notes=${NOTES}" \
-  -F "file=@${BIN_PATH}" \
+  --form-string "project=${PROJECT}" \
+  --form-string "version=${VERSION}" \
+  --form-string "notes=${NOTES}" \
+  -F "file=@\"${ESCAPED_BIN}\";type=application/octet-stream" \
   "${BASE_URL}/api/upload")"
 
 echo "Upload succeeded:"

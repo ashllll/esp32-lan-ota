@@ -1,6 +1,6 @@
-﻿<#
+<#
 .SYNOPSIS
-    One-command build, upload, MQTT notify & remote log CLI for esp32-lan-ota (Windows PowerShell).
+    One-command build, upload, MQTT notify & remote log CLI for esp32-lan-ota (Windows PowerShell 5.1+).
 .DESCRIPTION
     Supports PlatformIO and ESP-IDF projects, direct .bin uploads, MQTT v3.1.1 publish (--notify),
     project metadata queries (--info), and remote device log retrieval (--logs).
@@ -9,6 +9,8 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+Add-Type -AssemblyName System.Net.Http
+
 $DefaultOtaUrl = "http://127.0.0.1:8090"
 $MqttHost = if ($env:ESP32_MQTT_HOST) { $env:ESP32_MQTT_HOST } else { "" }
 $MqttPort = if ($env:ESP32_MQTT_PORT) { [int]$env:ESP32_MQTT_PORT } else { 1883 }
@@ -16,6 +18,7 @@ $MqttPort = if ($env:ESP32_MQTT_PORT) { [int]$env:ESP32_MQTT_PORT } else { 1883 
 $Project = ""
 $Version = ""
 $Notes = ""
+$NotesSet = $false
 $PioEnv = ""
 $BinPath = ""
 $OtaUrl = if ($env:ESP32_OTA_URL) { $env:ESP32_OTA_URL } else { "" }
@@ -28,7 +31,7 @@ $LogLimit = 100
 
 function Show-Usage {
 @"
-esp32-ota — Build & deploy ESP32 firmware to your LAN OTA server (Windows)
+esp32-ota -- Build & deploy ESP32 firmware to your LAN OTA server (Windows)
 
 Usage:
   esp32-ota [options]                      Auto-detect PlatformIO / ESP-IDF, build & upload
@@ -59,16 +62,60 @@ Environment:
 }
 
 function Fail([string]$Message) {
-    Write-Error "Error: $Message"
+    [Console]::Error.WriteLine("Error: $Message")
     exit 1
 }
 
 function Sanitize-Id([string]$Raw, [string]$Fallback) {
     $s = ([regex]::Replace($Raw.Trim(), '[^A-Za-z0-9._-]+', '-')).Trim('.', '_', '-')
-    if (-not $s -or ($s -notmatch '^[A-Za-z0-9]')) {
+    $s = [regex]::Replace($s, '\.{2,}', '.')
+    if ($s.Length -gt 64) {
+        $s = $s.Substring(0, 64).TrimEnd('.', '_', '-')
+    }
+    if (-not $s -or ($s -notmatch '^[A-Za-z0-9]') -or ($s -match '\.\.') -or ($s.ToLowerInvariant() -in @('latest.json', 'latest.bin'))) {
         return $Fallback
     }
     return $s
+}
+
+function Invoke-GitSafe([string[]]$GitArgs) {
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        return $null
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & git @GitArgs 2>$null
+        $code = $LASTEXITCODE
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0 -or $null -eq $out) {
+        return $null
+    }
+    $joined = (($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    if (-not $joined) {
+        return $null
+    }
+    return $joined
+}
+
+function Invoke-HttpGetUtf8([string]$Url, [int]$TimeoutSeconds = 10) {
+    $client = New-Object System.Net.Http.HttpClient
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSeconds)
+        $response = $client.GetAsync($Url).GetAwaiter().GetResult()
+        $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        if (-not $response.IsSuccessStatusCode) {
+            throw "HTTP $([int]$response.StatusCode) from ${Url}: $text"
+        }
+        return $text
+    } finally {
+        $client.Dispose()
+    }
 }
 
 function Resolve-OtaUrl {
@@ -84,13 +131,10 @@ function Resolve-OtaUrl {
     if ($candidates.Count -eq 0) {
         return $DefaultOtaUrl
     }
-    if ($candidates.Count -eq 1) {
-        return $candidates[0]
-    }
 
     foreach ($u in $candidates) {
         try {
-            $null = Invoke-WebRequest -Uri "$u/health" -TimeoutSec 2 -UseBasicParsing
+            $null = Invoke-HttpGetUtf8 -Url "$u/health" -TimeoutSeconds 2
             return $u
         } catch {
             continue
@@ -104,22 +148,25 @@ function Encode-MqttRemainingLength([int]$Length) {
     $n = $Length
     do {
         $b = $n % 128
-        $n = [math]::Floor($n / 128)
+        $n = [int][math]::Floor($n / 128)
         if ($n -gt 0) { $b = $b -bor 0x80 }
         $bytes.Add([byte]$b)
     } while ($n -gt 0)
-    return $bytes.ToArray()
+    return ,$bytes.ToArray()
 }
 
 function Encode-MqttString([string]$Text) {
     $utf8 = [System.Text.Encoding]::UTF8.GetBytes($Text)
-    $lenHi = [byte](($utf8.Length -shr 8) -band 0xFF)
+    if ($utf8.Length -gt 65535) {
+        throw "MQTT string exceeds 65535 bytes"
+    }
+    $lenHi = [byte]([math]::Floor($utf8.Length / 256) -band 0xFF)
     $lenLo = [byte]($utf8.Length -band 0xFF)
     $out = New-Object byte[] ($utf8.Length + 2)
     $out[0] = $lenHi
     $out[1] = $lenLo
     [Array]::Copy($utf8, 0, $out, 2, $utf8.Length)
-    return $out
+    return ,$out
 }
 
 function Join-Bytes([byte[][]]$Chunks) {
@@ -131,7 +178,7 @@ function Join-Bytes([byte[][]]$Chunks) {
         [Array]::Copy($c, 0, $buf, $pos, $c.Length)
         $pos += $c.Length
     }
-    return $buf
+    return ,$buf
 }
 
 function Publish-Mqtt([string]$TargetHost, [int]$TargetPort, [string]$Topic, [string]$Payload) {
@@ -142,10 +189,10 @@ function Publish-Mqtt([string]$TargetHost, [int]$TargetPort, [string]$Topic, [st
     $mqttUser = if ($env:ESP32_MQTT_USER) { $env:ESP32_MQTT_USER } else { "" }
     $mqttPass = if ($env:ESP32_MQTT_PASSWORD) { $env:ESP32_MQTT_PASSWORD } else { "" }
     if ($mqttUser) {
-        $flags = $flags -bor 0x80
+        $flags = [byte]($flags -bor 0x80)
         $payloadParts.Add((Encode-MqttString $mqttUser))
         if ($mqttPass) {
-            $flags = $flags -bor 0x40
+            $flags = [byte]($flags -bor 0x40)
             $payloadParts.Add((Encode-MqttString $mqttPass))
         }
     }
@@ -184,8 +231,13 @@ function Publish-Mqtt([string]$TargetHost, [int]$TargetPort, [string]$Topic, [st
         $stream.WriteTimeout = 3000
         $stream.Write($connectPkt, 0, $connectPkt.Length)
         $resp = New-Object byte[] 4
-        $read = $stream.Read($resp, 0, 4)
-        if ($read -lt 4 -or $resp[0] -ne 0x20 -or $resp[3] -ne 0x00) {
+        $offset = 0
+        while ($offset -lt 4) {
+            $n = $stream.Read($resp, $offset, 4 - $offset)
+            if ($n -le 0) { break }
+            $offset += $n
+        }
+        if ($offset -lt 4 -or $resp[0] -ne 0x20 -or $resp[1] -ne 0x02 -or $resp[3] -ne 0x00) {
             throw "MQTT CONNACK failed"
         }
         $stream.Write($pubPkt, 0, $pubPkt.Length)
@@ -196,27 +248,39 @@ function Publish-Mqtt([string]$TargetHost, [int]$TargetPort, [string]$Topic, [st
     }
 }
 
+function Add-FormStringPart(
+    [System.Net.Http.MultipartFormDataContent]$Form,
+    [string]$FieldName,
+    [string]$Value
+) {
+    $part = New-Object System.Net.Http.StringContent($Value, [System.Text.Encoding]::UTF8)
+    $disp = New-Object System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+    $disp.Name = '"' + $FieldName.Replace('"', '') + '"'
+    $part.Headers.ContentDisposition = $disp
+    $Form.Add($part)
+}
+
 # Parse raw CLI arguments so Unix-style flags (--project, -v, etc.) work cleanly
 $i = 0
 while ($i -lt $args.Count) {
     $arg = [string]$args[$i]
     switch ($arg) {
-        { $_ -in "-p", "--project" } { $i++; if ($i -ge $args.Count) { Fail "Missing value for --project" }; $Project = $args[$i] }
-        { $_ -in "-v", "--version" } { $i++; if ($i -ge $args.Count) { Fail "Missing value for --version" }; $Version = $args[$i] }
-        { $_ -in "-n", "--notes" }   { $i++; if ($i -ge $args.Count) { Fail "Missing value for --notes" };   $Notes = $args[$i] }
-        { $_ -in "-e", "--env" }     { $i++; if ($i -ge $args.Count) { Fail "Missing value for --env" };     $PioEnv = $args[$i] }
-        { $_ -in "-b", "--bin" }     { $i++; if ($i -ge $args.Count) { Fail "Missing value for --bin" };     $BinPath = $args[$i]; $NoBuild = $true }
+        { $_ -in "-p", "--project" } { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $Project = [string]$args[$i] }
+        { $_ -in "-v", "--version" } { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $Version = [string]$args[$i] }
+        { $_ -in "-n", "--notes" }   { $i++; if ($i -ge $args.Count) { Fail "Missing value for $arg" }; $Notes = [string]$args[$i]; $NotesSet = $true }
+        { $_ -in "-e", "--env" }     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $PioEnv = [string]$args[$i] }
+        { $_ -in "-b", "--bin" }     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $BinPath = [string]$args[$i]; $NoBuild = $true }
         "--no-build"                 { $NoBuild = $true }
-        { $_ -in "-u", "--url" }     { $i++; if ($i -ge $args.Count) { Fail "Missing value for --url" };     $OtaUrl = $args[$i] }
+        { $_ -in "-u", "--url" }     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $OtaUrl = [string]$args[$i] }
         "--notify"                   { $NotifyMqtt = $true }
-        "--topic"                    { $i++; if ($i -ge $args.Count) { Fail "Missing value for --topic" };   $MqttTopic = $args[$i] }
-        "--info"                     { $i++; if ($i -ge $args.Count) { Fail "Missing project for --info" };  $Mode = "info"; $QueryTarget = $args[$i] }
+        "--topic"                    { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $MqttTopic = [string]$args[$i] }
+        "--info"                     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing project for --info" }; $Mode = "info"; $QueryTarget = [string]$args[$i] }
         "--logs" {
             $i++
-            if ($i -ge $args.Count) { Fail "Missing device name for --logs" }
+            if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing device name for --logs" }
             $Mode = "logs"
-            $QueryTarget = $args[$i]
-            if (($i + 1) -lt $args.Count -and ($args[$i + 1] -match '^\d+$')) {
+            $QueryTarget = [string]$args[$i]
+            if (($i + 1) -lt $args.Count -and ([string]$args[$i + 1] -match '^\d+$')) {
                 $i++
                 $LogLimit = [int]$args[$i]
             }
@@ -237,15 +301,28 @@ if (-not $MqttHost) {
 }
 
 if ($Mode -eq "info") {
-    $resp = Invoke-RestMethod -Uri "$BaseUrl/ota/$QueryTarget/latest.json" -Method Get
-    $resp | ConvertTo-Json -Depth 6 | Write-Output
-    exit 0
+    try {
+        $rawJson = Invoke-HttpGetUtf8 -Url "$BaseUrl/ota/$QueryTarget/latest.json"
+        $rawJson | ConvertFrom-Json | ConvertTo-Json -Depth 6 | Write-Output
+        exit 0
+    } catch {
+        Fail $_.Exception.Message
+    }
 }
 
 if ($Mode -eq "logs") {
-    $resp = Invoke-WebRequest -Uri "$BaseUrl/api/logs/$QueryTarget?limit=$LogLimit&format=text" -Method Get -UseBasicParsing
-    Write-Output $resp.Content
-    exit 0
+    try {
+        $rawLogs = Invoke-HttpGetUtf8 -Url "$BaseUrl/api/logs/$QueryTarget?limit=$LogLimit&format=text"
+        if ($rawLogs) {
+            [Console]::Out.Write($rawLogs)
+            if (-not $rawLogs.EndsWith("`n")) {
+                [Console]::Out.WriteLine()
+            }
+        }
+        exit 0
+    } catch {
+        Fail $_.Exception.Message
+    }
 }
 
 # Determine project name
@@ -256,18 +333,14 @@ if (-not $Project) {
     if (-not $Project) { Fail "Invalid project name: must start with an alphanumeric character" }
 }
 
-# Determine version
-$inGit = $false
-if (Get-Command git -ErrorAction SilentlyContinue) {
-    $null = & git rev-parse --is-inside-work-tree 2>$null
-    if ($LASTEXITCODE -eq 0) { $inGit = $true }
-}
+# Determine version & git state safely under $ErrorActionPreference = "Stop"
+$inGit = ((Invoke-GitSafe @("rev-parse", "--is-inside-work-tree")) -eq "true")
 
 if (-not $Version) {
     $fallbackVer = "0.0.0-" + (Get-Date -Format "yyyyMMdd.HHmmss")
     if ($inGit) {
-        $gitVer = (& git describe --tags --always --dirty 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $gitVer) {
+        $gitVer = Invoke-GitSafe @("describe", "--tags", "--always", "--dirty")
+        if ($gitVer) {
             $Version = Sanitize-Id $gitVer $fallbackVer
         } else {
             $Version = $fallbackVer
@@ -281,9 +354,9 @@ if (-not $Version) {
 }
 
 # Determine release notes
-if (-not $Notes -and $inGit) {
-    $commitSubj = (& git log -1 --pretty=%s 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $commitSubj) { $Notes = $commitSubj }
+if (-not $NotesSet -and -not $Notes -and $inGit) {
+    $commitSubj = Invoke-GitSafe @("log", "-1", "--pretty=%s")
+    if ($commitSubj) { $Notes = $commitSubj }
 }
 
 # Build & locate firmware.bin
@@ -343,9 +416,9 @@ if (-not $BinPath) {
         if (-not (Test-Path "build\flasher_args.json")) {
             Fail "build\flasher_args.json not found. Build first or pass --bin."
         }
-        $flasher = Get-Content -Raw "build\flasher_args.json" | ConvertFrom-Json
-        if ($flasher.app -and $flasher.app.file) {
-            $BinPath = Join-Path "build" $flasher.app.file
+        $flasher = Get-Content -Raw -Encoding UTF8 "build\flasher_args.json" | ConvertFrom-Json
+        if ($flasher.PSObject.Properties['app'] -and $flasher.app -and $flasher.app.PSObject.Properties['file'] -and $flasher.app.file) {
+            $BinPath = Join-Path "build" ([string]$flasher.app.file)
         }
         if (-not $BinPath -or -not (Test-Path $BinPath)) {
             Fail "Could not locate app firmware from build\flasher_args.json. Use --bin."
@@ -364,21 +437,27 @@ $sizeBytes = (Get-Item $resolvedBin).Length
 Write-Host "Uploading firmware to $BaseUrl"
 Write-Host "  Project: $Project | Version: $Version | File: $resolvedBin ($sizeBytes bytes)"
 
-Add-Type -AssemblyName System.Net.Http
 $httpClient = New-Object System.Net.Http.HttpClient
 $content = New-Object System.Net.Http.MultipartFormDataContent
 $fileStream = $null
 try {
-    $content.Add((New-Object System.Net.Http.StringContent($Project)), "project")
-    $content.Add((New-Object System.Net.Http.StringContent($Version)), "version")
-    $content.Add((New-Object System.Net.Http.StringContent($Notes)), "notes")
+    Add-FormStringPart -Form $content -FieldName "project" -Value $Project
+    Add-FormStringPart -Form $content -FieldName "version" -Value $Version
+    Add-FormStringPart -Form $content -FieldName "notes" -Value $Notes
+
     $fileStream = [System.IO.File]::OpenRead($resolvedBin)
     $streamContent = New-Object System.Net.Http.StreamContent($fileStream)
     $streamContent.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse("application/octet-stream")
-    $content.Add($streamContent, "file", (Split-Path -Leaf $resolvedBin))
+    $fileDisp = New-Object System.Net.Http.Headers.ContentDispositionHeaderValue("form-data")
+    $fileDisp.Name = '"file"'
+    $safeLeaf = (Split-Path -Leaf $resolvedBin).Replace('"', '_')
+    $fileDisp.FileName = '"' + $safeLeaf + '"'
+    $streamContent.Headers.ContentDisposition = $fileDisp
+    $content.Add($streamContent)
 
     $response = $httpClient.PostAsync("$BaseUrl/api/upload", $content).GetAwaiter().GetResult()
-    $respBody = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+    $respBytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    $respBody = [System.Text.Encoding]::UTF8.GetString($respBytes)
     if (-not $response.IsSuccessStatusCode) {
         Fail "Upload failed (HTTP $([int]$response.StatusCode)): $respBody"
     }
@@ -400,7 +479,7 @@ if ($NotifyMqtt) {
     $topic = if ($MqttTopic) { $MqttTopic } else { "ota/$Project/update" }
     $latestPayload = $respBody
     try {
-        $latestPayload = (Invoke-WebRequest -Uri "$BaseUrl/ota/$Project/latest.json" -Method Get -UseBasicParsing).Content
+        $latestPayload = Invoke-HttpGetUtf8 -Url "$BaseUrl/ota/$Project/latest.json" -TimeoutSeconds 5
     } catch {
         $latestPayload = $respBody
     }

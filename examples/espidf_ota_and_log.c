@@ -11,6 +11,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include "esp_err.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
 #include "esp_log.h"
@@ -22,14 +23,49 @@
 
 static const char *TAG = "lan_ota";
 
+static void json_escape_copy(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst || dst_size == 0) {
+        return;
+    }
+    size_t j = 0;
+    if (src) {
+        for (size_t i = 0; src[i] != '\0' && j + 2 < dst_size; ++i) {
+            unsigned char c = (unsigned char)src[i];
+            if (c == '"' || c == '\\') {
+                dst[j++] = '\\';
+                dst[j++] = (char)c;
+            } else if (c == '\n') {
+                dst[j++] = '\\';
+                dst[j++] = 'n';
+            } else if (c == '\r') {
+                dst[j++] = '\\';
+                dst[j++] = 'r';
+            } else if (c == '\t') {
+                dst[j++] = '\\';
+                dst[j++] = 't';
+            } else if (c >= 0x20) {
+                dst[j++] = (char)c;
+            }
+        }
+    }
+    dst[j] = '\0';
+}
+
 esp_err_t remote_log_post(const char *level, const char *tag, const char *msg)
 {
     char url[160];
+    char safe_level[24];
+    char safe_tag[48];
+    char safe_msg[240];
     char body[384];
+    json_escape_copy(safe_level, sizeof(safe_level), level ? level : "INFO");
+    json_escape_copy(safe_tag, sizeof(safe_tag), tag ? tag : "");
+    json_escape_copy(safe_msg, sizeof(safe_msg), msg ? msg : "");
     snprintf(url, sizeof(url), "%s/api/log/%s", OTA_BASE_URL, DEVICE_ID);
     snprintf(body, sizeof(body),
              "{\"level\":\"%s\",\"tag\":\"%s\",\"msg\":\"%s\"}",
-             level, tag, msg);
+             safe_level, safe_tag, safe_msg);
 
     esp_http_client_config_t cfg = {
         .url = url,

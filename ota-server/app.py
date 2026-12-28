@@ -24,7 +24,10 @@ OTA_DIR = os.path.join(DATA_DIR, "ota")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
 MAX_LOG_REQ_BYTES = 256 * 1024
-MAX_LOG_FILE_BYTES = int(os.environ.get("MAX_LOG_MB", "5")) * 1024 * 1024
+MAX_LOG_FILE_BYTES = int(
+    os.environ.get("MAX_LOG_BYTES")
+    or (int(os.environ.get("MAX_LOG_MB", "5")) * 1024 * 1024)
+)
 LOG_BACKUPS = 2
 TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET_HOURS", "0"))))
 
@@ -34,7 +37,8 @@ SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "").strip()
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 DEFAULT_HOST = os.environ.get("DEFAULT_HOST", f"localhost:{PORT}").strip()
 
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+RESERVED_NAMES = {"latest.json", "latest.bin"}
 
 _ota_lock = threading.Lock()
 _log_locks: dict[str, threading.Lock] = {}
@@ -55,7 +59,12 @@ def now_log_ts() -> str:
 
 
 def valid_name(val: str) -> bool:
-    return bool(val and NAME_RE.match(val) and ".." not in val)
+    return bool(
+        val
+        and NAME_RE.match(val)
+        and ".." not in val
+        and val.lower() not in RESERVED_NAMES
+    )
 
 
 def get_log_lock(device: str) -> threading.Lock:
@@ -76,10 +85,10 @@ def notify_bark_async(title: str, body: str) -> None:
             if BARK_KEY.startswith(("http://", "https://")):
                 base = BARK_KEY.rstrip("/")
             elif BARK_URL:
-                base = f"{BARK_URL}/{urllib.parse.quote(BARK_KEY)}"
+                base = f"{BARK_URL}/{urllib.parse.quote(BARK_KEY, safe='')}"
             else:
                 return
-            url = f"{base}/{urllib.parse.quote(title)}/{urllib.parse.quote(body)}"
+            url = f"{base}/{urllib.parse.quote(title, safe='')}/{urllib.parse.quote(body, safe='')}"
             req = urllib.request.Request(url, method="GET")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 print(f"[{now_log_ts()}] [Bark] push HTTP {resp.status}", flush=True)
@@ -160,13 +169,14 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dic
             if line.lower().startswith("content-disposition:"):
                 disp = line.split(":", 1)[1].strip()
                 break
-        nm = re.search(r'name="([^"]+)"', disp)
+        nm = re.search(r'(?:^|[;\s])name=(?:"([^"]+)"|([^;\s\r\n]+))', disp, re.IGNORECASE)
         if not nm:
             continue
-        field_name = nm.group(1)
-        fn = re.search(r'filename="([^"]*)"', disp)
+        field_name = nm.group(1) if nm.group(1) is not None else nm.group(2)
+        fn = re.search(r'(?:^|[;\s])filename=(?:"([^"]*)"|([^;\s\r\n]*))', disp, re.IGNORECASE)
         if fn is not None:
-            files[field_name] = (fn.group(1), payload)
+            filename = fn.group(1) if fn.group(1) is not None else fn.group(2)
+            files[field_name] = (filename, payload)
         else:
             fields[field_name] = payload.decode("utf-8", errors="replace").strip()
     return fields, files
@@ -202,15 +212,24 @@ def list_projects_data(base_url: str) -> list[dict]:
         if not os.path.isdir(pdir) or not valid_name(proj):
             continue
         latest = read_json(os.path.join(pdir, "latest.json"))
-        versions = []
+        version_entries: list[tuple[str, int, str, dict]] = []
         for item in os.listdir(pdir):
             vdir = os.path.join(pdir, item)
             if os.path.isdir(vdir) and valid_name(item):
-                meta = read_json(os.path.join(vdir, "meta.json"))
-                if meta:
+                meta_path = os.path.join(vdir, "meta.json")
+                fw_path = os.path.join(vdir, "firmware.bin")
+                meta = read_json(meta_path)
+                if meta and os.path.isfile(fw_path):
+                    try:
+                        mtime_ns = os.stat(meta_path).st_mtime_ns
+                    except OSError:
+                        mtime_ns = 0
                     meta["url"] = f"{base_url}/ota/{proj}/{item}/firmware.bin"
-                    versions.append(meta)
-        versions.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+                    version_entries.append((meta.get("updated_at", ""), mtime_ns, item, meta))
+        version_entries.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
+        versions = [r[3] for r in version_entries]
+        if not latest and not versions:
+            continue
         if latest:
             latest = dict(latest)
             latest["url"] = f"{base_url}/ota/{proj}/{latest.get('version', '')}/firmware.bin"
@@ -276,12 +295,13 @@ def append_device_log(device: str, raw_body: bytes, content_type: str) -> int:
 def read_device_logs(device: str, limit: int) -> list[str]:
     limit = max(1, min(limit, 2000))
     log_path = os.path.join(LOG_DIR, f"{device}.log")
-    paths = [p for p in (f"{log_path}.1", log_path) if os.path.exists(p)]
-    if not paths:
-        return []
     buf: deque[str] = deque(maxlen=limit)
     lk = get_log_lock(device)
     with lk:
+        candidates = [*(f"{log_path}.{i}" for i in range(LOG_BACKUPS, 0, -1)), log_path]
+        paths = [p for p in candidates if os.path.exists(p)]
+        if not paths:
+            return []
         for p in paths:
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -625,7 +645,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != "HEAD":
+            self.wfile.write(raw)
 
     def _send_text(self, text: str, status: int = 200, ctype: str = "text/plain; charset=utf-8") -> None:
         raw = text.encode("utf-8")
@@ -634,7 +655,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        if self.command != "HEAD":
+            self.wfile.write(raw)
 
     def _send_file(self, path: str, meta: dict | None = None, head_only: bool = False) -> None:
         if not os.path.isfile(path):
@@ -665,9 +687,15 @@ class Handler(BaseHTTPRequestHandler):
     def _read_body(self, max_bytes: int) -> bytes:
         cl = self.headers.get("Content-Length")
         if cl is None:
+            self.close_connection = True
             raise ValueError("Missing Content-Length")
-        length = int(cl)
+        try:
+            length = int(cl)
+        except ValueError as exc:
+            self.close_connection = True
+            raise ValueError("Invalid Content-Length") from exc
         if length < 0 or length > max_bytes:
+            self.close_connection = True
             raise ValueError(f"Body too large ({length} > {max_bytes})")
         return self.rfile.read(length)
 
@@ -894,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             lk = get_log_lock(dev)
             with lk:
-                for suf in ("", ".1", ".2"):
+                for suf in ("", *(f".{i}" for i in range(1, LOG_BACKUPS + 1))):
                     p = os.path.join(LOG_DIR, f"{dev}.log{suf}")
                     if os.path.exists(p):
                         os.remove(p)
@@ -915,21 +943,35 @@ class Handler(BaseHTTPRequestHandler):
                     self._send_json({"error": "version not found"}, 404)
                     return
                 shutil.rmtree(vdir)
-                # Refresh latest if the deleted version was latest
-                rem = []
+                # Refresh latest if the deleted version was latest (or latest is missing/stale)
+                rem: list[tuple[str, int, str, dict]] = []
                 for item in os.listdir(pdir):
                     d = os.path.join(pdir, item)
                     if os.path.isdir(d) and valid_name(item):
-                        mt = read_json(os.path.join(d, "meta.json"))
-                        if mt:
-                            rem.append((mt.get("updated_at", ""), item, mt))
+                        meta_path = os.path.join(d, "meta.json")
+                        fw_path = os.path.join(d, "firmware.bin")
+                        mt = read_json(meta_path)
+                        if mt and os.path.isfile(fw_path):
+                            try:
+                                mtime_ns = os.stat(meta_path).st_mtime_ns
+                            except OSError:
+                                mtime_ns = 0
+                            rem.append((mt.get("updated_at", ""), mtime_ns, item, mt))
                 if not rem:
                     shutil.rmtree(pdir, ignore_errors=True)
                 else:
                     cur = read_json(os.path.join(pdir, "latest.json"))
-                    if not cur or cur.get("version") == ver:
-                        rem.sort(reverse=True)
-                        _, new_ver, new_meta = rem[0]
+                    cur_ver = str(cur.get("version", "")) if cur else ""
+                    cur_fw = os.path.join(pdir, cur_ver, "firmware.bin") if valid_name(cur_ver) else ""
+                    if (
+                        not cur
+                        or cur_ver == ver
+                        or not cur_fw
+                        or not os.path.isfile(cur_fw)
+                        or not os.path.isfile(os.path.join(pdir, "latest.bin"))
+                    ):
+                        rem.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
+                        _, _, new_ver, new_meta = rem[0]
                         with open(os.path.join(pdir, new_ver, "firmware.bin"), "rb") as f:
                             atomic_write_bytes(os.path.join(pdir, "latest.bin"), f.read())
                         atomic_write_json(os.path.join(pdir, "latest.json"), new_meta)
