@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# esp32-ota — One-command build, upload, MQTT notify & remote log CLI for esp32-lan-ota
+# Requirements: curl, python3 (plus pio or idf.py when building locally)
+#
+# Configuration via environment variables (or -u/--url):
+#   ESP32_OTA_URL       Explicit OTA server base URL (e.g. http://ota.local:8090)
+#   ESP32_OTA_URLS      Comma- or space-separated fallback URLs to probe in order
+#   ESP32_MQTT_HOST     MQTT broker host for --notify (default: host from OTA URL or 127.0.0.1)
+#   ESP32_MQTT_PORT     MQTT broker port for --notify (default: 1883)
+#   ESP32_MQTT_USER     Optional MQTT username
+#   ESP32_MQTT_PASSWORD Optional MQTT password
+
+DEFAULT_OTA_URL="http://127.0.0.1:8090"
+MQTT_HOST="${ESP32_MQTT_HOST:-}"
+MQTT_PORT="${ESP32_MQTT_PORT:-1883}"
+
+PROJECT=""
+VERSION=""
+NOTES=""
+PIO_ENV=""
+BIN_PATH=""
+OTA_URL="${ESP32_OTA_URL:-}"
+NO_BUILD=0
+NOTIFY_MQTT=0
+MQTT_TOPIC=""
+MODE="deploy"
+QUERY_TARGET=""
+LOG_LIMIT="100"
+
+usage() {
+  cat <<'EOF'
+esp32-ota — Build & deploy ESP32 firmware to your LAN OTA server
+
+Usage:
+  esp32-ota [options]                      Auto-detect PlatformIO / ESP-IDF, build & upload
+  esp32-ota --bin <firmware.bin> [options] Skip build and upload an existing .bin file
+  esp32-ota --info <project>               Show latest OTA metadata (latest.json) for a project
+  esp32-ota --logs <device> [limit]        Fetch remote debug logs for a device (default: 100)
+
+Options:
+  -p, --project <name>   Project name (default: sanitized current directory name)
+  -v, --version <ver>    Version string (default: git describe or 0.0.0-YYYYMMDD.HHMMSS)
+  -n, --notes <text>     Release notes (default: latest git commit subject)
+  -e, --env <pio_env>    PlatformIO environment name (for multi-env platformio.ini)
+  -b, --bin <path>       Path to firmware .bin (implies --no-build)
+      --no-build         Skip build and upload the newest built .bin in this project
+  -u, --url <base_url>   OTA server base URL (overrides ESP32_OTA_URL / ESP32_OTA_URLS)
+      --notify           Publish latest.json to MQTT broker after upload
+      --topic <topic>    MQTT topic for --notify (default: ota/<project>/update)
+  -h, --help             Show this help message
+
+Environment:
+  ESP32_OTA_URL          Single OTA server base URL (default: http://127.0.0.1:8090)
+  ESP32_OTA_URLS         Comma- or space-separated list of candidate OTA URLs to auto-probe
+  ESP32_MQTT_HOST        MQTT broker host (default: hostname of resolved OTA URL or 127.0.0.1)
+  ESP32_MQTT_PORT        MQTT broker port (default: 1883)
+  ESP32_MQTT_USER        Optional MQTT username
+  ESP32_MQTT_PASSWORD    Optional MQTT password
+
+Examples:
+  esp32-ota -u http://ota.local:8090
+  esp32-ota -v 1.2.0 -n "Fix Wi-Fi reconnect" --notify
+  esp32-ota -e esp32s3 -p smart-lamp
+  esp32-ota --bin build/app.bin -p sensor -v 0.9.0
+  esp32-ota --info sensor
+  esp32-ota --logs esp32-01 50
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+sanitize_id() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+raw = sys.argv[1].strip()
+fallback = sys.argv[2]
+s = re.sub(r'[^A-Za-z0-9._-]+', '-', raw).strip('._-')
+if not s or not re.match(r'^[A-Za-z0-9]', s):
+    s = fallback
+print(s)
+PY
+}
+
+extract_host() {
+  python3 - "$1" <<'PY'
+import sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+print(u.hostname or "127.0.0.1")
+PY
+}
+
+detect_ota_url() {
+  if [[ -n "$OTA_URL" ]]; then
+    echo "${OTA_URL%/}"
+    return 0
+  fi
+
+  local candidates=()
+  if [[ -n "${ESP32_OTA_URLS:-}" ]]; then
+    local normalized="${ESP32_OTA_URLS//,/ }"
+    local item
+    for item in $normalized; do
+      [[ -n "$item" ]] && candidates+=("${item%/}")
+    done
+  fi
+
+  if [[ "${#candidates[@]}" -eq 0 ]]; then
+    echo "$DEFAULT_OTA_URL"
+    return 0
+  fi
+
+  if [[ "${#candidates[@]}" -eq 1 ]]; then
+    echo "${candidates[0]}"
+    return 0
+  fi
+
+  local u
+  for u in "${candidates[@]}"; do
+    if curl -fsS --connect-timeout 1 --max-time 2 "${u}/health" >/dev/null 2>&1; then
+      echo "$u"
+      return 0
+    fi
+  done
+  die "Unable to reach any OTA server in ESP32_OTA_URLS (${candidates[*]}). Use -u http://<host>:8090."
+}
+
+mqtt_publish() {
+  local host="$1" port="$2" topic="$3" payload="$4"
+  python3 - "$host" "$port" "$topic" "$payload" <<'PY'
+import os, socket, struct, sys
+
+host = sys.argv[1]
+port = int(sys.argv[2])
+topic = sys.argv[3].encode("utf-8")
+payload = sys.argv[4].encode("utf-8")
+user = os.environ.get("ESP32_MQTT_USER", "").encode("utf-8")
+password = os.environ.get("ESP32_MQTT_PASSWORD", "").encode("utf-8")
+
+def encode_len(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n % 128
+        n //= 128
+        if n > 0:
+            b |= 0x80
+        out.append(b)
+        if n == 0:
+            break
+    return bytes(out)
+
+def mqtt_str(b: bytes) -> bytes:
+    return struct.pack("!H", len(b)) + b
+
+# CONNECT (MQTT 3.1.1, clean session, keepalive=10)
+cid = b"esp32-ota-cli"
+connect_flags = 0x02  # Clean Session
+connect_payload = mqtt_str(cid)
+if user:
+    connect_flags |= 0x80
+    connect_payload += mqtt_str(user)
+    if password:
+        connect_flags |= 0x40
+        connect_payload += mqtt_str(password)
+
+vh = mqtt_str(b"MQTT") + bytes([4, connect_flags]) + struct.pack("!H", 10)
+connect_pkt = bytes([0x10]) + encode_len(len(vh) + len(connect_payload)) + vh + connect_payload
+
+# PUBLISH (QoS 0, retain=0)
+pub_body = mqtt_str(topic) + payload
+pub_pkt = bytes([0x30]) + encode_len(len(pub_body)) + pub_body
+
+# DISCONNECT
+disc_pkt = bytes([0xE0, 0x00])
+
+with socket.create_connection((host, port), timeout=3) as s:
+    s.sendall(connect_pkt)
+    resp = s.recv(4)
+    if len(resp) < 4 or resp[0] != 0x20 or resp[3] != 0x00:
+        raise RuntimeError(f"MQTT CONNACK failed: {resp!r}")
+    s.sendall(pub_pkt)
+    s.sendall(disc_pkt)
+PY
+}
+
+# Parse CLI arguments
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--project) PROJECT="${2:?missing value for --project}"; shift 2 ;;
+    -v|--version) VERSION="${2:?missing value for --version}"; shift 2 ;;
+    -n|--notes)   NOTES="${2:?missing value for --notes}"; shift 2 ;;
+    -e|--env)     PIO_ENV="${2:?missing value for --env}"; shift 2 ;;
+    -b|--bin)     BIN_PATH="${2:?missing value for --bin}"; NO_BUILD=1; shift 2 ;;
+    --no-build)   NO_BUILD=1; shift ;;
+    -u|--url)     OTA_URL="${2:?missing value for --url}"; shift 2 ;;
+    --notify)     NOTIFY_MQTT=1; shift ;;
+    --topic)      MQTT_TOPIC="${2:?missing value for --topic}"; shift 2 ;;
+    --info)       MODE="info"; QUERY_TARGET="${2:?missing project name for --info}"; shift 2 ;;
+    --logs)
+      MODE="logs"
+      QUERY_TARGET="${2:?missing device name for --logs}"
+      shift 2
+      if [[ $# -gt 0 && "$1" =~ ^[0-9]+$ ]]; then
+        LOG_LIMIT="$1"
+        shift
+      fi
+      ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            die "Unknown option: $1 (use --help for usage)" ;;
+  esac
+done
+
+BASE_URL="$(detect_ota_url)"
+if [[ -z "$MQTT_HOST" ]]; then
+  MQTT_HOST="$(extract_host "$BASE_URL")"
+fi
+
+if [[ "$MODE" == "info" ]]; then
+  curl -fsS "${BASE_URL}/ota/${QUERY_TARGET}/latest.json" | python3 -m json.tool
+  exit 0
+fi
+
+if [[ "$MODE" == "logs" ]]; then
+  curl -fsS "${BASE_URL}/api/logs/${QUERY_TARGET}?limit=${LOG_LIMIT}&format=text"
+  exit 0
+fi
+
+# Determine project name
+if [[ -z "$PROJECT" ]]; then
+  PROJECT="$(sanitize_id "$(basename "$PWD")" "esp32-app")"
+else
+  PROJECT="$(sanitize_id "$PROJECT" "")"
+  [[ -n "$PROJECT" ]] || die "Invalid project name: must start with an alphanumeric character"
+fi
+
+# Determine version
+if [[ -z "$VERSION" ]]; then
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    GIT_VER="$(git describe --tags --always --dirty 2>/dev/null || true)"
+    VERSION="$(sanitize_id "$GIT_VER" "0.0.0-$(date +%Y%m%d.%H%M%S)")"
+  else
+    VERSION="0.0.0-$(date +%Y%m%d.%H%M%S)"
+  fi
+else
+  VERSION="$(sanitize_id "$VERSION" "")"
+  [[ -n "$VERSION" ]] || die "Invalid version: must start with an alphanumeric character"
+fi
+
+# Determine notes
+if [[ -z "$NOTES" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  NOTES="$(git log -1 --pretty=%s 2>/dev/null || true)"
+fi
+
+# Build & locate firmware.bin
+if [[ -z "$BIN_PATH" ]]; then
+  if [[ -f "platformio.ini" ]]; then
+    echo "Detected PlatformIO project"
+    if [[ "$NO_BUILD" -eq 0 ]]; then
+      command -v pio >/dev/null 2>&1 || die "'pio' not found in PATH. Install PlatformIO or use --bin."
+      if [[ -n "$PIO_ENV" ]]; then
+        pio run -e "$PIO_ENV"
+      else
+        pio run
+      fi
+    fi
+
+    if [[ -n "$PIO_ENV" ]]; then
+      BIN_PATH=".pio/build/${PIO_ENV}/firmware.bin"
+    else
+      BIN_PATH="$(python3 - <<'PY'
+import glob, os
+bins = glob.glob(".pio/build/*/firmware.bin")
+if not bins:
+    print("")
+else:
+    bins.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    print(bins[0])
+PY
+)"
+    fi
+    [[ -f "$BIN_PATH" ]] || die "PlatformIO firmware.bin not found (check build output or specify -e <env>)."
+
+  elif [[ -f "CMakeLists.txt" ]] && ([[ -f "sdkconfig" ]] || [[ -f "main/CMakeLists.txt" ]]); then
+    echo "Detected ESP-IDF project"
+    if [[ "$NO_BUILD" -eq 0 ]]; then
+      if ! command -v idf.py >/dev/null 2>&1; then
+        IDF_EXPORT=""
+        if [[ -n "${IDF_PATH:-}" && -f "${IDF_PATH}/export.sh" ]]; then
+          IDF_EXPORT="${IDF_PATH}/export.sh"
+        else
+          for f in "$HOME"/.espressif/v*/esp-idf/export.sh "$HOME"/esp/esp-idf/export.sh; do
+            [[ -f "$f" ]] && IDF_EXPORT="$f"
+          done
+        fi
+        [[ -n "$IDF_EXPORT" ]] || die "'idf.py' not found and no ESP-IDF export.sh detected. Source ESP-IDF or use --bin."
+        echo "Loading ESP-IDF environment: $IDF_EXPORT"
+        # shellcheck disable=SC1090
+        source "$IDF_EXPORT" >/dev/null
+      fi
+      idf.py build
+    fi
+
+    [[ -f "build/flasher_args.json" ]] || die "build/flasher_args.json not found. Build first or pass --bin."
+    BIN_PATH="$(python3 - <<'PY'
+import json, os
+with open("build/flasher_args.json", "r", encoding="utf-8") as f:
+    data = json.load(f)
+app_file = data.get("app", {}).get("file", "")
+print(os.path.join("build", app_file) if app_file else "")
+PY
+)"
+    [[ -f "$BIN_PATH" ]] || die "Could not locate app firmware from build/flasher_args.json. Use --bin."
+  else
+    die "Current directory is neither a PlatformIO nor an ESP-IDF project. Run from a project root or pass --bin <firmware.bin>."
+  fi
+fi
+
+[[ -f "$BIN_PATH" ]] || die "Firmware file does not exist: $BIN_PATH"
+
+SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
+echo "Uploading firmware to ${BASE_URL}"
+echo "  Project: ${PROJECT} | Version: ${VERSION} | File: ${BIN_PATH} (${SIZE_BYTES} bytes)"
+
+RESP="$(curl -fsS -X POST \
+  -F "project=${PROJECT}" \
+  -F "version=${VERSION}" \
+  -F "notes=${NOTES}" \
+  -F "file=@${BIN_PATH}" \
+  "${BASE_URL}/api/upload")"
+
+echo "Upload succeeded:"
+echo "$RESP" | python3 -m json.tool
+echo ""
+echo "OTA Endpoints:"
+echo "  Metadata:  ${BASE_URL}/ota/${PROJECT}/latest.json"
+echo "  Firmware:  ${BASE_URL}/ota/${PROJECT}/latest.bin"
+echo "  Dashboard: ${BASE_URL}/"
+
+if [[ "$NOTIFY_MQTT" -eq 1 ]]; then
+  TOPIC="${MQTT_TOPIC:-ota/${PROJECT}/update}"
+  LATEST_JSON="$(curl -fsS "${BASE_URL}/ota/${PROJECT}/latest.json" 2>/dev/null || echo "$RESP")"
+  if mqtt_publish "$MQTT_HOST" "$MQTT_PORT" "$TOPIC" "$LATEST_JSON"; then
+    echo "MQTT notification published (${MQTT_HOST}:${MQTT_PORT}) -> topic: ${TOPIC}"
+  else
+    echo "Warning: firmware uploaded, but MQTT publish failed (${MQTT_HOST}:${MQTT_PORT})" >&2
+  fi
+fi

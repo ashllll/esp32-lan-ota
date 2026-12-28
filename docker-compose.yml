@@ -1,0 +1,56 @@
+services:
+  emqx:
+    image: emqx/emqx:5.8
+    container_name: esp32-emqx
+    restart: unless-stopped
+    environment:
+      - TZ=${TZ:-UTC}
+      - EMQX_NODE__NAME=emqx@127.0.0.1
+      - EMQX_DASHBOARD__DEFAULT_USERNAME=${EMQX_DASHBOARD_USER:-admin}
+      - EMQX_DASHBOARD__DEFAULT_PASSWORD=${EMQX_DASHBOARD_PASSWORD:?Set EMQX_DASHBOARD_PASSWORD in .env}
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+      - "${MQTT_WS_PORT:-8083}:8083"
+      - "${EMQX_DASHBOARD_PORT:-18083}:18083"
+    volumes:
+      - ./emqx/data:/opt/emqx/data
+      - ./emqx/log:/opt/emqx/log
+    healthcheck:
+      test: ["CMD", "/opt/emqx/bin/emqx", "ctl", "status"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+
+  esp32-ota:
+    image: python:3.12-slim
+    container_name: esp32-ota
+    restart: unless-stopped
+    # Note: On Linux hosts with certain 10GbE NICs (e.g. Marvell/Aquantia AQC113C
+    # using the `atlantic` driver where GRO + Docker bridge NAT can stall large
+    # HTTP uploads/downloads), replace `ports:` below with `network_mode: host`
+    # and set `PORT=${OTA_PORT:-8090}`.
+    ports:
+      - "${OTA_PORT:-8090}:8090"
+    command: ["python3", "-u", "/app/app.py"]
+    environment:
+      - TZ=${TZ:-UTC}
+      - TZ_OFFSET_HOURS=${TZ_OFFSET_HOURS:-0}
+      - PORT=8090
+      - DATA_DIR=/data
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
+      - DEFAULT_HOST=${DEFAULT_HOST:-localhost:8090}
+      - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-32}
+      - MAX_LOG_MB=${MAX_LOG_MB:-5}
+      - BARK_URL=${BARK_URL:-}
+      - BARK_KEY=${BARK_KEY:-}
+      - SERVERCHAN_KEY=${SERVERCHAN_KEY:-}
+    volumes:
+      - ./ota-server/app.py:/app/app.py:ro
+      - ./data:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, urllib.request; urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get('PORT', '8090')}/health\", timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
