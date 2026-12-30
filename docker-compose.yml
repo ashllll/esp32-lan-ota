@@ -10,7 +10,8 @@ services:
       - EMQX_DASHBOARD__DEFAULT_PASSWORD=${EMQX_DASHBOARD_PASSWORD:?Set EMQX_DASHBOARD_PASSWORD in .env}
     ports:
       - "${MQTT_PORT:-1883}:1883"
-      - "${MQTT_WS_PORT:-8083}:8083"
+      # Uncomment below only if WebSocket MQTT clients are needed on your LAN
+      # - "${MQTT_WS_PORT:-8083}:8083"
       - "${EMQX_DASHBOARD_PORT:-18083}:18083"
     volumes:
       - ./emqx/data:/opt/emqx/data
@@ -42,6 +43,11 @@ services:
       - DEFAULT_HOST=${DEFAULT_HOST:-localhost:8090}
       - MAX_UPLOAD_MB=${MAX_UPLOAD_MB:-32}
       - MAX_LOG_MB=${MAX_LOG_MB:-5}
+      - OTA_ADMIN_TOKEN=${OTA_ADMIN_TOKEN:-}
+      - ALLOWED_HOSTS=${ALLOWED_HOSTS:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-}
+      - SOCKET_TIMEOUT_SEC=${SOCKET_TIMEOUT_SEC:-30}
+      - MAX_LOG_LOCKS=${MAX_LOG_LOCKS:-256}
       - BARK_URL=${BARK_URL:-}
       - BARK_KEY=${BARK_KEY:-}
       - SERVERCHAN_KEY=${SERVERCHAN_KEY:-}

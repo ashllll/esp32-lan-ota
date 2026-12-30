@@ -22,6 +22,7 @@ $NotesSet = $false
 $PioEnv = ""
 $BinPath = ""
 $OtaUrl = if ($env:ESP32_OTA_URL) { $env:ESP32_OTA_URL } else { "" }
+$AdminToken = if ($env:OTA_ADMIN_TOKEN) { $env:OTA_ADMIN_TOKEN } else { "" }
 $NoBuild = $false
 $NotifyMqtt = $false
 $MqttTopic = ""
@@ -47,6 +48,7 @@ Options:
   -b, --bin <path>       Path to firmware .bin (implies --no-build)
       --no-build         Skip build and upload the newest built .bin in this project
   -u, --url <base_url>   OTA server base URL (overrides ESP32_OTA_URL / ESP32_OTA_URLS)
+  -t, --token <token>    Admin Bearer token (overrides OTA_ADMIN_TOKEN / tokens.env)
       --notify           Publish latest.json to MQTT broker after upload
       --topic <topic>    MQTT topic for --notify (default: ota/<project>/update)
   -h, --help             Show this help message
@@ -58,7 +60,35 @@ Environment:
   ESP32_MQTT_PORT        MQTT broker port (default: 1883)
   ESP32_MQTT_USER        Optional MQTT username
   ESP32_MQTT_PASSWORD    Optional MQTT password
+  OTA_ADMIN_TOKEN        Optional admin Bearer token (falls back to ~/.config/fnos-tools/tokens.env)
 "@ | Write-Output
+}
+
+function Read-TokenFile([string]$Key) {
+    $tokFile = Join-Path $HOME ".config/fnos-tools/tokens.env"
+    if (-not (Test-Path -LiteralPath $tokFile -PathType Leaf)) {
+        return ""
+    }
+    try {
+        foreach ($raw in (Get-Content -LiteralPath $tokFile -Encoding UTF8 -ErrorAction Stop)) {
+            $line = $raw.Trim()
+            if (-not $line -or $line.StartsWith("#")) { continue }
+            if ($line.StartsWith("export ")) { $line = $line.Substring(7).Trim() }
+            $eq = $line.IndexOf("=")
+            if ($eq -lt 1) { continue }
+            $k = $line.Substring(0, $eq).Trim()
+            if ($k -eq $Key) {
+                $v = $line.Substring($eq + 1).Trim()
+                if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+                    $v = $v.Substring(1, $v.Length - 2)
+                }
+                return $v
+            }
+        }
+    } catch {
+        return ""
+    }
+    return ""
 }
 
 function Fail([string]$Message) {
@@ -272,6 +302,7 @@ while ($i -lt $args.Count) {
         { $_ -in "-b", "--bin" }     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $BinPath = [string]$args[$i]; $NoBuild = $true }
         "--no-build"                 { $NoBuild = $true }
         { $_ -in "-u", "--url" }     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $OtaUrl = [string]$args[$i] }
+        { $_ -in "-t", "--token" }   { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $AdminToken = [string]$args[$i] }
         "--notify"                   { $NotifyMqtt = $true }
         "--topic"                    { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing value for $arg" }; $MqttTopic = [string]$args[$i] }
         "--info"                     { $i++; if ($i -ge $args.Count -or -not [string]$args[$i]) { Fail "Missing project for --info" }; $Mode = "info"; $QueryTarget = [string]$args[$i] }
@@ -438,6 +469,14 @@ Write-Host "Uploading firmware to $BaseUrl"
 Write-Host "  Project: $Project | Version: $Version | File: $resolvedBin ($sizeBytes bytes)"
 
 $httpClient = New-Object System.Net.Http.HttpClient
+if ($AdminToken -and $AdminToken.Trim()) {
+    $AdminToken = $AdminToken.Trim()
+} else {
+    $AdminToken = (Read-TokenFile "OTA_ADMIN_TOKEN").Trim()
+}
+if ($AdminToken) {
+    $httpClient.DefaultRequestHeaders.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $AdminToken)
+}
 $content = New-Object System.Net.Http.MultipartFormDataContent
 $fileStream = $null
 try {

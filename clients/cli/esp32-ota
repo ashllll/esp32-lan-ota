@@ -11,6 +11,7 @@ set -euo pipefail
 #   ESP32_MQTT_PORT     MQTT broker port for --notify (default: 1883)
 #   ESP32_MQTT_USER     Optional MQTT username
 #   ESP32_MQTT_PASSWORD Optional MQTT password
+#   OTA_ADMIN_TOKEN     Optional admin Bearer token (falls back to ~/.config/fnos-tools/tokens.env)
 
 DEFAULT_OTA_URL="http://127.0.0.1:8090"
 MQTT_HOST="${ESP32_MQTT_HOST:-}"
@@ -22,6 +23,7 @@ NOTES=""
 PIO_ENV=""
 BIN_PATH=""
 OTA_URL="${ESP32_OTA_URL:-}"
+ADMIN_TOKEN="${OTA_ADMIN_TOKEN:-}"
 NO_BUILD=0
 NOTIFY_MQTT=0
 MQTT_TOPIC=""
@@ -47,6 +49,7 @@ Options:
   -b, --bin <path>       Path to firmware .bin (implies --no-build)
       --no-build         Skip build and upload the newest built .bin in this project
   -u, --url <base_url>   OTA server base URL (overrides ESP32_OTA_URL / ESP32_OTA_URLS)
+  -t, --token <token>    Admin Bearer token (overrides OTA_ADMIN_TOKEN / tokens.env)
       --notify           Publish latest.json to MQTT broker after upload
       --topic <topic>    MQTT topic for --notify (default: ota/<project>/update)
   -h, --help             Show this help message
@@ -58,6 +61,7 @@ Environment:
   ESP32_MQTT_PORT        MQTT broker port (default: 1883)
   ESP32_MQTT_USER        Optional MQTT username
   ESP32_MQTT_PASSWORD    Optional MQTT password
+  OTA_ADMIN_TOKEN        Optional admin Bearer token (falls back to ~/.config/fnos-tools/tokens.env)
 
 Examples:
   esp32-ota -u http://ota.local:8090
@@ -229,6 +233,8 @@ while [[ $# -gt 0 ]]; do
     -b|--bin)     require_arg "$#" "$1" "${2:-}"; BIN_PATH="$2"; NO_BUILD=1; shift 2 ;;
     --no-build)   NO_BUILD=1; shift ;;
     -u|--url)     require_arg "$#" "$1" "${2:-}"; OTA_URL="$2"; shift 2 ;;
+    -t|--token)   require_arg "$#" "$1" "${2:-}"; ADMIN_TOKEN="$2"; shift 2 ;;
+    --token=*)    ADMIN_TOKEN="${1#--token=}"; shift ;;
     --notify)     NOTIFY_MQTT=1; shift ;;
     --topic)      require_arg "$#" "$1" "${2:-}"; MQTT_TOPIC="$2"; shift 2 ;;
     --info)       require_arg "$#" "$1" "${2:-}"; MODE="info"; QUERY_TARGET="$2"; shift 2 ;;
@@ -362,10 +368,49 @@ SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
 echo "Uploading firmware to ${BASE_URL}"
 echo "  Project: ${PROJECT} | Version: ${VERSION} | File: ${BIN_PATH} (${SIZE_BYTES} bytes)"
 
+read_token_file() {
+  local key="$1"
+  local tok_file="${HOME}/.config/fnos-tools/tokens.env"
+  [[ -r "$tok_file" ]] || return 0
+  python3 - "$tok_file" "$key" <<'PY'
+import sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                print(v, end="")
+                break
+except OSError:
+    pass
+PY
+}
+
+if [[ -z "$ADMIN_TOKEN" ]]; then
+  ADMIN_TOKEN="$(read_token_file "OTA_ADMIN_TOKEN")"
+fi
+
+CURL_AUTH=()
+if [[ -n "$ADMIN_TOKEN" ]]; then
+  CURL_AUTH=(-H "Authorization: Bearer $ADMIN_TOKEN")
+fi
+
 ESCAPED_BIN="${BIN_PATH//\\/\\\\}"
 ESCAPED_BIN="${ESCAPED_BIN//\"/\\\"}"
 
 RESP="$(curl -fsS -X POST \
+  ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} \
   --form-string "project=${PROJECT}" \
   --form-string "version=${VERSION}" \
   --form-string "notes=${NOTES}" \

@@ -4,11 +4,14 @@ ESP32 LAN OTA Firmware Server & Remote Debug Log Collector.
 Zero external dependencies (Python 3.12 stdlib only).
 """
 
-from collections import deque
+from __future__ import annotations
+
+from collections import OrderedDict, deque
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -29,19 +32,29 @@ MAX_LOG_FILE_BYTES = int(
     or (int(os.environ.get("MAX_LOG_MB", "5")) * 1024 * 1024)
 )
 LOG_BACKUPS = 2
-TZ = timezone(timedelta(hours=int(os.environ.get("TZ_OFFSET_HOURS", "0"))))
+_TZ_OFFSET_ENV = os.environ.get("TZ_OFFSET_HOURS", "").strip()
+TZ = timezone(timedelta(hours=int(_TZ_OFFSET_ENV))) if _TZ_OFFSET_ENV else datetime.now().astimezone().tzinfo
 
 BARK_URL = os.environ.get("BARK_URL", "").strip().rstrip("/")
 BARK_KEY = os.environ.get("BARK_KEY", "").strip().strip("/")
 SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "").strip()
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
 DEFAULT_HOST = os.environ.get("DEFAULT_HOST", f"localhost:{PORT}").strip()
+OTA_ADMIN_TOKEN = os.environ.get("OTA_ADMIN_TOKEN", "").strip()
+ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()
+}
+ALLOWED_ORIGINS = {
+    o.strip().lower().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()
+}
+SOCKET_TIMEOUT_SEC = max(5.0, float(os.environ.get("SOCKET_TIMEOUT_SEC", "30")))
+MAX_LOG_LOCKS = max(32, int(os.environ.get("MAX_LOG_LOCKS", "256")))
 
 NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RESERVED_NAMES = {"latest.json", "latest.bin"}
 
 _ota_lock = threading.Lock()
-_log_locks: dict[str, threading.Lock] = {}
+_log_locks: OrderedDict[str, threading.Lock] = OrderedDict()
 _log_locks_guard = threading.Lock()
 
 
@@ -67,13 +80,24 @@ def valid_name(val: str) -> bool:
     )
 
 
-def get_log_lock(device: str) -> threading.Lock:
+def get_log_lock(device: str, create: bool = True) -> threading.Lock | None:
     with _log_locks_guard:
         lk = _log_locks.get(device)
-        if lk is None:
-            lk = threading.Lock()
-            _log_locks[device] = lk
+        if lk is not None:
+            _log_locks.move_to_end(device)
+            return lk
+        if not create:
+            return None
+        lk = threading.Lock()
+        _log_locks[device] = lk
+        while len(_log_locks) > MAX_LOG_LOCKS:
+            _log_locks.popitem(last=False)
         return lk
+
+
+def drop_log_lock(device: str) -> None:
+    with _log_locks_guard:
+        _log_locks.pop(device, None)
 
 
 def notify_bark_async(title: str, body: str) -> None:
@@ -295,13 +319,14 @@ def append_device_log(device: str, raw_body: bytes, content_type: str) -> int:
 def read_device_logs(device: str, limit: int) -> list[str]:
     limit = max(1, min(limit, 2000))
     log_path = os.path.join(LOG_DIR, f"{device}.log")
+    candidates = [*(f"{log_path}.{i}" for i in range(LOG_BACKUPS, 0, -1)), log_path]
+    if not any(os.path.exists(p) for p in candidates):
+        return []
     buf: deque[str] = deque(maxlen=limit)
-    lk = get_log_lock(device)
+    lk = get_log_lock(device, create=True)
+    assert lk is not None
     with lk:
-        candidates = [*(f"{log_path}.{i}" for i in range(LOG_BACKUPS, 0, -1)), log_path]
         paths = [p for p in candidates if os.path.exists(p)]
-        if not paths:
-            return []
         for p in paths:
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -384,6 +409,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="sub">Plain HTTP (ESP-IDF / Arduino / PlatformIO) &middot; Endpoint <span id="originText" class="mono"></span></div>
   </div>
   <div class="row">
+    <input type="password" id="adminToken" placeholder="Admin Bearer Token" style="width:190px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:#0f172a;color:var(--text);font-size:12px">
     <button class="sec" onclick="refreshAll()">Refresh</button>
   </div>
 </header>
@@ -476,6 +502,12 @@ function fmtSize(n) {
   return (n / 1024 / 1024).toFixed(2) + ' MB';
 }
 
+function authHeaders(extra = {}) {
+  const el = document.getElementById('adminToken');
+  const tok = el ? el.value.trim() : '';
+  return tok ? Object.assign({'Authorization': 'Bearer ' + tok}, extra) : extra;
+}
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -527,7 +559,7 @@ async function rollback(project, version) {
   if (!confirm(`Roll back ${project} latest to ${version}?`)) return;
   const r = await fetch(`/api/projects/${encodeURIComponent(project)}/rollback`, {
     method: 'POST',
-    headers: {'Content-Type': 'application/json'},
+    headers: authHeaders({'Content-Type': 'application/json'}),
     body: JSON.stringify({version}),
   });
   if (r.ok) { toast(`Rolled back ${project} -> ${version}`); loadProjects(); }
@@ -536,7 +568,7 @@ async function rollback(project, version) {
 
 async function delVer(project, version) {
   if (!confirm(`Delete ${project} version ${version}?`)) return;
-  const r = await fetch(`/api/projects/${encodeURIComponent(project)}/${encodeURIComponent(version)}`, {method: 'DELETE'});
+  const r = await fetch(`/api/projects/${encodeURIComponent(project)}/${encodeURIComponent(version)}`, {method: 'DELETE', headers: authHeaders()});
   if (r.ok) { toast(`Deleted ${project} ${version}`); loadProjects(); }
   else toast('Delete failed', true);
 }
@@ -578,7 +610,7 @@ function renderLogs() {
 async function clearLogs() {
   const dev = document.getElementById('deviceSelect').value;
   if (!dev || !confirm(`Clear all logs for device ${dev}?`)) return;
-  const r = await fetch(`/api/logs/${encodeURIComponent(dev)}`, {method: 'DELETE'});
+  const r = await fetch(`/api/logs/${encodeURIComponent(dev)}`, {method: 'DELETE', headers: authHeaders()});
   if (r.ok) { toast('Logs cleared'); loadDevices(); }
 }
 
@@ -596,7 +628,7 @@ document.getElementById('uploadForm').addEventListener('submit', async (e) => {
   btn.disabled = true; st.textContent = 'Uploading...';
   try {
     const fd = new FormData(e.target);
-    const r = await fetch('/api/upload', {method: 'POST', body: fd});
+    const r = await fetch('/api/upload', {method: 'POST', headers: authHeaders(), body: fd});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Upload failed');
     toast(`Uploaded: ${d.project} v${d.version}`);
@@ -623,10 +655,46 @@ refreshAll();
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self):
+        super().setup()
+        self.request.settimeout(SOCKET_TIMEOUT_SEC)
+
+    def _verify_admin(self) -> bool:
+        if ALLOWED_HOSTS:
+            raw_host = (self.headers.get("Host") or "").strip()
+            host_only = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").strip().lower()
+            if host_only and host_only not in ALLOWED_HOSTS:
+                self._send_json({"error": "disallowed Host header"}, 403)
+                return False
+        origin = (self.headers.get("Origin") or "").strip().lower().rstrip("/")
+        if origin:
+            o_host = (urllib.parse.urlsplit(origin).hostname or "").strip().lower()
+            req_host = (urllib.parse.urlsplit(f"//{(self.headers.get('Host') or '').strip()}").hostname or "").strip().lower()
+            pub_origin = PUBLIC_BASE_URL.lower().rstrip("/")
+            if origin not in ALLOWED_ORIGINS and origin != pub_origin and not (o_host and o_host == req_host):
+                self._send_json({"error": "disallowed Origin"}, 403)
+                return False
+        if OTA_ADMIN_TOKEN:
+            auth = self.headers.get("Authorization") or ""
+            tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not tok or not hmac.compare_digest(tok, OTA_ADMIN_TOKEN):
+                raw = (json.dumps({"error": "unauthorized"}, ensure_ascii=False) + "\n").encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("WWW-Authenticate", "Bearer")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(raw)
+                return False
+        return True
 
     def log_message(self, fmt, *args):
         print(f"[{now_log_ts()}] {self.client_address[0]} {fmt % args}", flush=True)
@@ -803,6 +871,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/upload":
+            if not self._verify_admin():
+                return
             try:
                 body = self._read_body(MAX_UPLOAD_BYTES)
                 ctype = self.headers.get("Content-Type", "")
@@ -867,6 +937,8 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/projects/([^/]+)/rollback$", path)
         if m:
+            if not self._verify_admin():
+                return
             proj = urllib.parse.unquote(m.group(1))
             if not valid_name(proj):
                 self._send_json({"error": "invalid project"}, 400)
@@ -916,12 +988,21 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/logs/([^/]+)$", path)
         if m:
+            if not self._verify_admin():
+                return
             dev = urllib.parse.unquote(m.group(1))
             if not valid_name(dev):
                 self._send_json({"error": "invalid device name"}, 400)
                 return
-            lk = get_log_lock(dev)
-            with lk:
+            lk = get_log_lock(dev, create=False)
+            if lk is not None:
+                with lk:
+                    for suf in ("", *(f".{i}" for i in range(1, LOG_BACKUPS + 1))):
+                        p = os.path.join(LOG_DIR, f"{dev}.log{suf}")
+                        if os.path.exists(p):
+                            os.remove(p)
+                drop_log_lock(dev)
+            else:
                 for suf in ("", *(f".{i}" for i in range(1, LOG_BACKUPS + 1))):
                     p = os.path.join(LOG_DIR, f"{dev}.log{suf}")
                     if os.path.exists(p):
@@ -931,6 +1012,8 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.match(r"^/api/projects/([^/]+)/([^/]+)$", path)
         if m:
+            if not self._verify_admin():
+                return
             proj = urllib.parse.unquote(m.group(1))
             ver = urllib.parse.unquote(m.group(2))
             if not valid_name(proj) or not valid_name(ver):
