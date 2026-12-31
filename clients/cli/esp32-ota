@@ -253,18 +253,98 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+read_env_file() {
+  local file="$1" key="$2"
+  [[ -r "$file" ]] || return 0
+  python3 - "$file" "$key" <<'PY'
+import sys
+path, key = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == key:
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                print(v, end="")
+                break
+except OSError:
+    pass
+PY
+}
+
+read_token_file() {
+  read_env_file "${HOME}/.config/fnos-tools/tokens.env" "$1"
+}
+
+ENDPOINTS_FILE="${HOME}/.config/fnos-tools/endpoints.env"
+if [[ -z "$OTA_URL" && -z "${ESP32_OTA_URLS:-}" ]]; then
+  _ep_urls="$(read_env_file "$ENDPOINTS_FILE" "ESP32_OTA_URLS")"
+  if [[ -n "$_ep_urls" ]]; then
+    ESP32_OTA_URLS="$_ep_urls"
+  else
+    _ep_single="$(read_env_file "$ENDPOINTS_FILE" "ESP32_OTA_URL")"
+    [[ -n "$_ep_single" ]] && OTA_URL="$_ep_single"
+  fi
+fi
+if [[ -z "$MQTT_HOST" ]]; then
+  MQTT_HOST="$(read_env_file "$ENDPOINTS_FILE" "ESP32_MQTT_HOST")"
+fi
+
+if [[ -z "$ADMIN_TOKEN" ]]; then
+  ADMIN_TOKEN="$(read_token_file "OTA_ADMIN_TOKEN")"
+fi
+
+ALLOW_PLAINTEXT_LAN="$(read_env_file "$ENDPOINTS_FILE" "FNOS_ALLOW_PLAINTEXT_LAN")"
+AUTH_CFG=""
+cleanup_auth_cfg() {
+  [[ -n "$AUTH_CFG" && -f "$AUTH_CFG" ]] && rm -f "$AUTH_CFG"
+}
+trap cleanup_auth_cfg EXIT
+
+CURL_AUTH=()
+if [[ -n "$ADMIN_TOKEN" ]]; then
+  case "$ADMIN_TOKEN" in
+    *$'\r'*|*$'\n'*) die "Invalid Bearer token: contains CR/LF control characters" ;;
+  esac
+  AUTH_CFG="$(umask 077; mktemp)"
+  chmod 600 "$AUTH_CFG"
+  ESC_TOK="${ADMIN_TOKEN//\\/\\\\}"
+  ESC_TOK="${ESC_TOK//\"/\\\"}"
+  printf 'header = "Authorization: Bearer %s"\n' "$ESC_TOK" > "$AUTH_CFG"
+  CURL_AUTH=(-K "$AUTH_CFG")
+fi
+
+warn_plaintext_token() {
+  local url="$1"
+  [[ -n "$ADMIN_TOKEN" ]] || return 0
+  [[ "${FNOS_ALLOW_PLAINTEXT_LAN:-${ALLOW_PLAINTEXT_LAN:-0}}" == "1" ]] && return 0
+  if [[ "$url" == http://* && "$url" != http://127.0.0.1* && "$url" != http://localhost* && "$url" != http://\[::1\]* ]]; then
+    echo "Warning: sending Bearer token over plaintext HTTP to ${url} (set FNOS_ALLOW_PLAINTEXT_LAN=1 in endpoints.env to silence)." >&2
+  fi
+}
+
 BASE_URL="$(detect_ota_url)"
+warn_plaintext_token "$BASE_URL"
 if [[ -z "$MQTT_HOST" ]]; then
   MQTT_HOST="$(extract_host "$BASE_URL")"
 fi
 
 if [[ "$MODE" == "info" ]]; then
-  curl -fsS "${BASE_URL}/ota/${QUERY_TARGET}/latest.json" | python3 -m json.tool
+  curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "${BASE_URL}/ota/${QUERY_TARGET}/latest.json" | python3 -m json.tool
   exit 0
 fi
 
 if [[ "$MODE" == "logs" ]]; then
-  curl -fsS "${BASE_URL}/api/logs/${QUERY_TARGET}?limit=${LOG_LIMIT}&format=text"
+  curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "${BASE_URL}/api/logs/${QUERY_TARGET}?limit=${LOG_LIMIT}&format=text"
   exit 0
 fi
 
@@ -368,44 +448,6 @@ SIZE_BYTES="$(wc -c < "$BIN_PATH" | tr -d ' ')"
 echo "Uploading firmware to ${BASE_URL}"
 echo "  Project: ${PROJECT} | Version: ${VERSION} | File: ${BIN_PATH} (${SIZE_BYTES} bytes)"
 
-read_token_file() {
-  local key="$1"
-  local tok_file="${HOME}/.config/fnos-tools/tokens.env"
-  [[ -r "$tok_file" ]] || return 0
-  python3 - "$tok_file" "$key" <<'PY'
-import sys
-path, key = sys.argv[1], sys.argv[2]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[7:].strip()
-            if "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            if k.strip() == key:
-                v = v.strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-                    v = v[1:-1]
-                print(v, end="")
-                break
-except OSError:
-    pass
-PY
-}
-
-if [[ -z "$ADMIN_TOKEN" ]]; then
-  ADMIN_TOKEN="$(read_token_file "OTA_ADMIN_TOKEN")"
-fi
-
-CURL_AUTH=()
-if [[ -n "$ADMIN_TOKEN" ]]; then
-  CURL_AUTH=(-H "Authorization: Bearer $ADMIN_TOKEN")
-fi
-
 ESCAPED_BIN="${BIN_PATH//\\/\\\\}"
 ESCAPED_BIN="${ESCAPED_BIN//\"/\\\"}"
 
@@ -427,7 +469,7 @@ echo "  Dashboard: ${BASE_URL}/"
 
 if [[ "$NOTIFY_MQTT" -eq 1 ]]; then
   TOPIC="${MQTT_TOPIC:-ota/${PROJECT}/update}"
-  LATEST_JSON="$(curl -fsS "${BASE_URL}/ota/${PROJECT}/latest.json" 2>/dev/null || echo "$RESP")"
+  LATEST_JSON="$(curl -fsS ${CURL_AUTH[@]+"${CURL_AUTH[@]}"} "${BASE_URL}/ota/${PROJECT}/latest.json" 2>/dev/null || echo "$RESP")"
   if mqtt_publish "$MQTT_HOST" "$MQTT_PORT" "$TOPIC" "$LATEST_JSON"; then
     echo "MQTT notification published (${MQTT_HOST}:${MQTT_PORT}) -> topic: ${TOPIC}"
   else

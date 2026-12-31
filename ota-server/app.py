@@ -47,6 +47,7 @@ ALLOWED_HOSTS = {
 ALLOWED_ORIGINS = {
     o.strip().lower().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()
 }
+TRUST_PROXY_HEADERS = os.environ.get("TRUST_PROXY_HEADERS", "0").strip().lower() in {"1", "true", "yes", "on"}
 SOCKET_TIMEOUT_SEC = max(5.0, float(os.environ.get("SOCKET_TIMEOUT_SEC", "30")))
 MAX_LOG_LOCKS = max(32, int(os.environ.get("MAX_LOG_LOCKS", "256")))
 
@@ -208,11 +209,18 @@ def parse_multipart(content_type: str, body: bytes) -> tuple[dict[str, str], dic
 
 def atomic_write_bytes(path: str, data: bytes) -> None:
     tmp = f"{path}.tmp.{threading.get_ident()}"
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def atomic_write_json(path: str, obj: dict) -> None:
@@ -666,20 +674,37 @@ class Handler(BaseHTTPRequestHandler):
         self.request.settimeout(SOCKET_TIMEOUT_SEC)
 
     def _verify_admin(self) -> bool:
-        if ALLOWED_HOSTS:
-            raw_host = (self.headers.get("Host") or "").strip()
-            host_only = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").strip().lower()
-            if host_only and host_only not in ALLOWED_HOSTS:
-                self._send_json({"error": "disallowed Host header"}, 403)
-                return False
-        origin = (self.headers.get("Origin") or "").strip().lower().rstrip("/")
-        if origin:
-            o_host = (urllib.parse.urlsplit(origin).hostname or "").strip().lower()
-            req_host = (urllib.parse.urlsplit(f"//{(self.headers.get('Host') or '').strip()}").hostname or "").strip().lower()
-            pub_origin = PUBLIC_BASE_URL.lower().rstrip("/")
-            if origin not in ALLOWED_ORIGINS and origin != pub_origin and not (o_host and o_host == req_host):
-                self._send_json({"error": "disallowed Origin"}, 403)
-                return False
+        try:
+            if ALLOWED_HOSTS:
+                raw_host = (self.headers.get("Host") or "").strip()
+                host_only = (urllib.parse.urlsplit(f"//{raw_host}").hostname or "").strip().lower()
+                if not host_only or host_only not in ALLOWED_HOSTS:
+                    self._send_json({"error": "disallowed Host header"}, 403)
+                    return False
+            origin = (self.headers.get("Origin") or "").strip().lower().rstrip("/")
+            if origin:
+                o_parsed = urllib.parse.urlsplit(origin)
+                o_host = (o_parsed.hostname or "").strip().lower()
+                o_scheme = (o_parsed.scheme or "").strip().lower()
+                o_port = o_parsed.port or (443 if o_scheme == "https" else 80 if o_scheme == "http" else None)
+
+                raw_req_host = (self.headers.get("Host") or "").strip()
+                r_parsed = urllib.parse.urlsplit(f"//{raw_req_host}")
+                req_host = (r_parsed.hostname or "").strip().lower()
+                if TRUST_PROXY_HEADERS:
+                    req_scheme = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip().lower()
+                else:
+                    req_scheme = "http"
+                req_port = r_parsed.port or (443 if req_scheme == "https" else 80)
+
+                pub_origin = PUBLIC_BASE_URL.lower().rstrip("/")
+                same_origin = bool(o_host and o_host == req_host and o_scheme == req_scheme and o_port == req_port)
+                if origin not in ALLOWED_ORIGINS and origin != pub_origin and not same_origin:
+                    self._send_json({"error": "disallowed Origin"}, 403)
+                    return False
+        except ValueError:
+            self._send_json({"error": "invalid Host or Origin header"}, 403)
+            return False
         if OTA_ADMIN_TOKEN:
             auth = self.headers.get("Authorization") or ""
             tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -703,7 +728,10 @@ class Handler(BaseHTTPRequestHandler):
         if PUBLIC_BASE_URL:
             return PUBLIC_BASE_URL
         host = (self.headers.get("Host") or DEFAULT_HOST).strip()
-        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
+        if TRUST_PROXY_HEADERS:
+            proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
+        else:
+            proto = "http"
         return f"{proto}://{host}"
 
     def _send_json(self, obj: dict, status: int = 200) -> None:
